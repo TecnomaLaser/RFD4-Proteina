@@ -1,0 +1,40 @@
+# Guidance config: pull an unindexed motif onto its conditioned placement.
+#
+# Reference from an inference config as a sibling of `search:` / `refinement:`, e.g.:
+#   defaults:
+#     - guidance: unindexed_motif_placement
+#
+# Only useful for a run whose motif is unindexed (`C_IDX` value=False on the fragments).
+# Unindexed tokens are context, so the emit mask zeroes any delta added to them; the metric
+# reaches the motif through the insertion head's unindexed -> generated token mapping instead.
+# `insertion_fn` is already wired in `generate.py`, so no sampler change is needed -- the
+# provider runs only because this term reads the `predicted_insertion_mapping` namespace.
+#
+# The cost is placement, not internal geometry: no superposition, just the squared distance
+# from each inserted token's CA to the absolute coordinate its unindexed token was conditioned
+# to. Costing internal geometry instead is the mistake recorded in
+# `configs/metrics/inline_metrics/design_metrics.yaml` -- a motif placed 12 A away scores ~0.
+
+metrics:
+  unindexed_motif_placement:
+    _target_: rfproteina.metrics.unindexed_motif_placement_guidance_metric.UnindexedMotifPlacementMetric
+    # Sum, like ContractCAMetric. Set true to average over inserted atoms, which makes one
+    # weight transfer between inputs whose motifs differ in size.
+    mean_over_atoms: false
+
+terms:
+  unindexed_motif_placement.sq_dist: # keyed by "metric_name.output_key"
+    bb_ca: # per-modality schedule; omitted modalities contribute 0
+      # Negative weight -> minimise the placement error (guidance always maximises).
+      #
+      # The window is the open parameter and is deliberately NOT the t in [0, 0.1] of the
+      # contract_ca example: placement is decided over the earlier, coarse part of the
+      # trajectory, but a pull applied while the state is still mostly noise moves a motif
+      # that has not been inserted anywhere yet, and the mapping that early is unreliable.
+      # t in [0.1, 0.5] is a starting guess, not a tuned value -- sweep w and the window
+      # before reading anything into a result.
+      _target_: rfproteina.guidance.schedules.window
+      _partial_: true
+      w: -0.05
+      t_start: 0.1
+      t_end: 0.5
