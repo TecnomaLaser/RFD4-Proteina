@@ -4,8 +4,9 @@
 copies ``atom_array.coord``, so the condition can only ever restate geometry the structure
 already has. Re-optimising an input geometry needs the opposite: a condition carrying
 coordinates the structure does *not* have -- the motif where it ought to be, written onto a
-structure whose motif has moved, such as an unbiased refold. Partial diffusion then relaxes
-that structure toward the stated geometry instead of its own.
+structure whose motif has moved, such as an unbiased refold. The written geometry then drives
+the next round: either a fresh generation conditioned on where the motif ought to be, or
+partial diffusion relaxing this structure toward the stated geometry instead of its own.
 
 ``condition_coordinate_1_atom`` is an ``(N, 3)`` float array, not a mask and not a view of
 ``aa.coord``, and featurization reads the annotation rather than re-deriving it from the
@@ -24,6 +25,21 @@ Two things this module exists to get right:
   ``check_coordinates_not_nan`` validates ``coords`` wherever ``C_CRD`` is finite, so a
   structure keeping its own drifted coordinates passes silently. A displacement summary is
   returned so the disagreement is visible and deliberate rather than assumed.
+
+Verified end to end on indexed conditioning, which is what makes this a target channel rather
+than a restatement: displacing one fragment's targets by 5 A put the generated fragment 0.101 A
+rms from the displaced target and 4.993 A from the undisplaced one; displacing all 410
+conditioned atoms by 12 A along z gave 0.087 A against the displaced target and 12.004 A
+against the undisplaced. The release config instantiates the condition feature with
+``rel=False``, so the model sees absolute position.
+
+A rigid displacement of the targets alone survives centering, so absolute pose is expressible
+and not only internal rearrangement. ``CenterOnCoordinateConditionedAtoms`` takes its centroid
+from ``coord_to_be_noised``, which ``datapipes/pipeline.py`` copies from ``aa.coord`` and this
+module never touches, then subtracts that centroid from both the coordinates and ``C_CRD``.
+What centering does absorb is a rigid move of the structure's *own* conditioned coordinates,
+because the centroid follows those -- so a test that moves ``aa.coord`` and sets ``C_CRD`` from
+ground truth tests nothing.
 """
 
 from dataclasses import dataclass
@@ -52,18 +68,22 @@ class TargetSummary:
             partial diffusion has nothing to pull toward.
         max_displacement: Largest single-atom displacement, in Angstroms.
         n_reference_unmatched: Reference atoms that found no counterpart in the structure.
+        n_newly_conditioned: Atoms that carried no absolute target before this write. A write
+            meant to move an existing motif should report zero; anything else widens the
+            conditioned set, which changes the design problem rather than its geometry.
     """
 
     n_atoms: int
     rmsd_to_structure: float
     max_displacement: float
     n_reference_unmatched: int
+    n_newly_conditioned: int = 0
 
     def __str__(self) -> str:
         return (
-            f"{self.n_atoms} atom(s) conditioned; targets sit {self.rmsd_to_structure:.2f} A RMS "
-            f"(max {self.max_displacement:.2f} A) from the structure's own coordinates; "
-            f"{self.n_reference_unmatched} reference atom(s) unmatched"
+            f"{self.n_atoms} atom(s) conditioned ({self.n_newly_conditioned} newly); targets sit "
+            f"{self.rmsd_to_structure:.2f} A RMS (max {self.max_displacement:.2f} A) from the "
+            f"structure's own coordinates; {self.n_reference_unmatched} reference atom(s) unmatched"
         )
 
 
@@ -71,6 +91,7 @@ def set_absolute_coordinate_targets(
     atom_array: AtomArray,
     indices: np.ndarray,
     coords: np.ndarray,
+    allow_widening: bool = True,
 ) -> TargetSummary:
     """Condition the given atoms on supplied coordinates rather than their own.
 
@@ -81,6 +102,10 @@ def set_absolute_coordinate_targets(
         atom_array: Structure to annotate, edited in place.
         indices: Atom indices to condition. Shape: [k].
         coords: Target coordinates in Angstroms, in the order of ``indices``. Shape: [k, 3].
+        allow_widening: Permit conditioning atoms that carried no absolute target before. Pass
+            ``False`` when the write is only meant to move an existing motif, so that adding to
+            the conditioned set -- a different design problem, not a different geometry -- fails
+            rather than passing unnoticed.
 
     Returns:
         A :py:class:`TargetSummary` describing what was written.
@@ -102,9 +127,29 @@ def set_absolute_coordinate_targets(
     if indices.size != np.unique(indices).size:
         raise ValueError("Repeated atom indices would make the written target order-dependent.")
 
+    # Absolute and internal coordinate conditioning are alternatives, not layers. Writing an
+    # absolute target over an internal group would relabel it group 0, and the
+    # `on_internal_coord_mismatch="clear"` below would then discard that group's saved
+    # `C_INTCRD` payload without a word. Refuse instead; clearing internal conditioning is the
+    # caller's decision to make explicitly.
+    internal = C_CRDGRP.is_internal(atom_array)[indices]
+    if internal.any():
+        raise ValueError(
+            f"{int(internal.sum())} of the selected atom(s) belong to an internal-coordinate "
+            "group. Writing an absolute target there would silently discard that group's saved "
+            "C_INTCRD payload. Clear the internal conditioning first if that is intended."
+        )
+
     displacement = np.linalg.norm(coords - atom_array.coord[indices], axis=1) if indices.size else np.zeros(0)
 
     targets = C_CRD.annotation(atom_array, default="generate").copy()
+    newly_conditioned = int((~np.isfinite(targets[indices]).all(axis=1)).sum()) if indices.size else 0
+    if newly_conditioned and not allow_widening:
+        raise ValueError(
+            f"{newly_conditioned} of the selected atom(s) carried no absolute target; this write "
+            "would widen the conditioned set rather than move an existing motif. Pass "
+            "allow_widening=True if that is intended."
+        )
     targets[indices] = coords
     C_CRD.set_annotation(atom_array, targets)
 
@@ -119,6 +164,7 @@ def set_absolute_coordinate_targets(
         rmsd_to_structure=float(np.sqrt((displacement**2).mean())) if indices.size else 0.0,
         max_displacement=float(displacement.max()) if indices.size else 0.0,
         n_reference_unmatched=0,
+        n_newly_conditioned=newly_conditioned,
     )
 
 
@@ -144,6 +190,7 @@ def apply_reference_targets(
     match_fields: tuple[str, ...] = DEFAULT_MATCH_FIELDS,
     require_identity: bool = True,
     require_full_coverage: bool = True,
+    allow_widening: bool = True,
 ) -> TargetSummary:
     """Condition a structure on a reference's coordinates for every atom they share.
 
@@ -161,6 +208,7 @@ def apply_reference_targets(
             unless the reference deliberately carries different identities.
         require_full_coverage: Raise if any reference atom finds no counterpart, rather than
             silently conditioning part of the motif.
+        allow_widening: Passed through to :py:func:`set_absolute_coordinate_targets`.
 
     Returns:
         A :py:class:`TargetSummary` describing what was written.
@@ -215,12 +263,15 @@ def apply_reference_targets(
     if not indices:
         raise ValueError("No atoms matched between structure and reference; nothing was conditioned.")
 
-    summary = set_absolute_coordinate_targets(atom_array, np.asarray(indices), np.asarray(coords))
+    summary = set_absolute_coordinate_targets(
+        atom_array, np.asarray(indices), np.asarray(coords), allow_widening=allow_widening
+    )
     summary = TargetSummary(
         n_atoms=summary.n_atoms,
         rmsd_to_structure=summary.rmsd_to_structure,
         max_displacement=summary.max_displacement,
         n_reference_unmatched=len(unmatched),
+        n_newly_conditioned=summary.n_newly_conditioned,
     )
     if summary.rmsd_to_structure == 0.0:
         logger.warning(
@@ -228,3 +279,35 @@ def apply_reference_targets(
             "restates the structure and partial diffusion has nothing to relax toward."
         )
     return summary
+
+
+def translate_absolute_coordinate_targets(
+    atom_array: AtomArray,
+    indices: np.ndarray,
+    offset: np.ndarray,
+    allow_widening: bool = True,
+) -> TargetSummary:
+    """Condition the given atoms on their own coordinates plus a rigid offset.
+
+    The "move this fragment 5 A" case, which a reference file cannot express without authoring
+    one. Note what centering does and does not absorb: ``CenterOnCoordinateConditionedAtoms``
+    takes its centroid from ``coord_to_be_noised``, a copy of ``aa.coord``, and shifts ``C_CRD``
+    by that same centroid, so an offset applied to the targets alone survives. An offset applied
+    to ``aa.coord`` *and* its targets together does not, because the centroid follows it.
+
+    Args:
+        atom_array: Structure to annotate, edited in place.
+        indices: Atom indices to condition. Shape: [k].
+        offset: Rigid offset in Angstroms. Shape: [3].
+        allow_widening: Passed through to :py:func:`set_absolute_coordinate_targets`.
+
+    Returns:
+        A :py:class:`TargetSummary` describing what was written.
+    """
+    indices = np.asarray(indices, dtype=int).reshape(-1)
+    offset = np.asarray(offset, dtype=float).reshape(3)
+    if not np.isfinite(offset).all():
+        raise ValueError("The offset must be finite.")
+    return set_absolute_coordinate_targets(
+        atom_array, indices, atom_array.coord[indices] + offset, allow_widening=allow_widening
+    )

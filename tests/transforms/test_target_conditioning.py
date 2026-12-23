@@ -16,6 +16,7 @@ from rfproteina.conditions import C_CRDGRP
 from rfproteina.transforms.utils.target_conditioning import (
     apply_reference_targets,
     set_absolute_coordinate_targets,
+    translate_absolute_coordinate_targets,
 )
 
 _BACKBONE = ("N", "CA", "C", "O")
@@ -190,3 +191,58 @@ def test_targets_equal_to_the_structure_are_reported_as_a_no_op():
 
     assert summary.rmsd_to_structure == pytest.approx(0.0)
     assert summary.max_displacement == pytest.approx(0.0)
+
+
+def test_internal_coordinate_groups_are_refused():
+    """Absolute and internal conditioning are alternatives; overwriting would discard C_INTCRD."""
+    structure = _structure([(1, "GLY"), (2, "ALA")])
+    groups = C_CRDGRP.annotation(structure, default="generate").copy()
+    groups[structure.res_id == 1] = 1
+    C_CRDGRP.set_annotation(structure, groups)
+
+    with pytest.raises(ValueError, match="internal-coordinate group"):
+        set_absolute_coordinate_targets(
+            structure,
+            np.flatnonzero(structure.res_id == 1),
+            np.zeros((int((structure.res_id == 1).sum()), 3)),
+        )
+
+    # Nothing was written, and the internal group survives.
+    assert np.isnan(C_CRD.annotation(structure, default="generate")).all()
+    assert C_CRDGRP.is_internal(structure)[structure.res_id == 1].all()
+
+
+def test_widening_the_conditioned_set_is_reported_and_can_be_refused():
+    structure = _structure([(1, "GLY"), (2, "ALA")])
+    first = np.flatnonzero(structure.res_id == 1)
+
+    summary = set_absolute_coordinate_targets(structure, first, np.zeros((first.size, 3)))
+    assert summary.n_newly_conditioned == first.size
+
+    # Rewriting the same atoms moves a motif rather than widening the set.
+    moved = set_absolute_coordinate_targets(structure, first, np.ones((first.size, 3)), allow_widening=False)
+    assert moved.n_newly_conditioned == 0
+
+    second = np.flatnonzero(structure.res_id == 2)
+    with pytest.raises(ValueError, match="widen the conditioned set"):
+        set_absolute_coordinate_targets(structure, second, np.zeros((second.size, 3)), allow_widening=False)
+
+
+def test_translate_offsets_the_structures_own_coordinates():
+    structure = _structure([(1, "GLY")])
+    indices = np.arange(structure.array_length())
+    original = structure.coord.copy()
+
+    summary = translate_absolute_coordinate_targets(structure, indices, np.array([0.0, 0.0, 5.0]))
+    stored = C_CRD.annotation(structure, default="generate")
+
+    assert np.allclose(stored, original + np.array([0.0, 0.0, 5.0]))
+    assert np.allclose(structure.coord, original)  # the structure itself is untouched
+    assert summary.max_displacement == pytest.approx(5.0)
+    assert summary.rmsd_to_structure == pytest.approx(5.0)
+
+
+def test_translate_rejects_a_non_finite_offset():
+    structure = _structure([(1, "GLY")])
+    with pytest.raises(ValueError, match="finite"):
+        translate_absolute_coordinate_targets(structure, np.arange(4), np.array([np.nan, 0.0, 0.0]))
