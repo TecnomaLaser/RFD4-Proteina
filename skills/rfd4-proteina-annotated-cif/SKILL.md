@@ -4,7 +4,8 @@ description: >
   Create, inspect, explain, modify, and validate annotated CIF/mmCIF inputs for
   RFProteina with AtomWorks Python APIs. Use automatically for any question or
   task involving an existing annotated CIF, adding or changing conditioning,
-  selecting fixed backbone or motif atoms, indexing/unindexing residues,
+  selecting fixed backbone or motif atoms, conditioning on target coordinates the
+  input does not have, indexing/unindexing residues,
   hotspots, RASA, H-bonds, internal-coordinate groups, centroids, expandable
   segments, bonds, charges, combining annotated structures, or preparing a
   structure file as an annotated CIF.

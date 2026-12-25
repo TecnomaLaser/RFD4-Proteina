@@ -160,6 +160,9 @@ conditions:
 `C_CRD` and `C_SEQ` take a boolean directly, `true`
 copies the structure's own coordinate or identity at the selection, `false` leaves it free. Every
 other condition is an enum, string, or float value you choose yourself.
+A `C_CRD` entry can also carry the coordinates it should hold — `translate`, `coords` or
+`from_structure` — which conditions those atoms on where they *should* be rather than where the
+input has them; see [target coordinates](../../reference/yaml-json.md#target-coordinates).
 Overlapping entries for the same annotation resolve **last write wins**, in
 declaration order. The [annotations reference](../../reference/annotations.md#supported-annotations)
 and the [condition annotations table](../../reference/yaml-json.md#condition-annotations) list every

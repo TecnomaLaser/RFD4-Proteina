@@ -96,6 +96,45 @@ C_SEQ.set_annotation(aa, known)
 Start from a fresh default only when authoring a new condition or intentionally
 resetting an old one.
 
+## Condition on coordinates the input does not have
+
+`set_absolute_coordinate_conditioning()` copies `atom_array.coord`, so the condition can only
+restate geometry the input already has. To condition on where atoms *should* be — a motif at a
+desired geometry, written onto a structure whose motif has moved — write the target into
+`C_CRD` instead:
+
+```python
+from rfproteina.utils.target_coords import set_coordinate_targets
+
+indices = np.flatnonzero(target_backbone)
+report = set_coordinate_targets(aa, indices, desired_xyz)   # (len(indices), 3), Angstrom
+print(report.render())
+```
+
+`C_CRD` is an `(n_atoms, 3)` payload, not a mask, and featurization reads the annotation rather
+than re-deriving it from the structure, so the written target is what the model conditions on.
+It is treated as ground truth: nothing in the condition expresses tolerance, so it asserts a
+position rather than pulling toward one, and nothing pins the atom either — the design follows
+the target only as far as the model chooses to.
+
+The disagreement this creates between `C_CRD` and `atom_array.coord` is **not** checked at
+inference, so verify it deliberately: `set_coordinate_targets` returns the displacement it
+wrote and warns when a target merely restates the structure.
+
+Guards worth knowing, since each covers a way to get this silently wrong:
+
+- Atoms in an internal-coordinate group are refused rather than converted to absolute.
+- Widening the conditioned set needs `allow_new_conditioned_atoms=True`; by default a selection
+  landing on unconditioned atoms is treated as a selection mistake.
+- `retarget_from_structure()` reads targets off a reference by atom identity and requires
+  `res_name` to agree, because a reference numbered one residue off still matches on
+  `(chain_id, res_id, atom_name)`.
+
+The same operations are available declaratively in a condition spec — a `C_CRD` entry carrying
+`translate`, `coords` or `from_structure` — and as a pass over a written annotated CIF through
+`scripts/write_target_coords.py`. See the
+[target coordinates reference](../../../docs/reference/yaml-json.md#target-coordinates).
+
 Use `chain_iid` instead of `chain_id` when an assembly contains multiple
 instances of the same source chain. Inspect unique values before selecting:
 

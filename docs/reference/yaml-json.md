@@ -128,7 +128,7 @@ conditions:
 
 | Annotation | Full name | Value(s) | `select:` covers | Notes |
 | --- | --- | --- | --- | --- |
-| `C_CRD` | coordinate | `true` / `false` | atoms | Boolean selection; stores the atom's real coordinate. |
+| `C_CRD` | coordinate | `true` / `false` | atoms | Boolean selection; stores the atom's real coordinate, or a supplied one — see [Target coordinates](#target-coordinates). |
 | `C_SEQ` | sequence | `true` / `false` | residues | Boolean selection; stores the residue's real `res_name`. |
 | `C_HOT` | hotspot | `true` / `false` | atoms | |
 | `C_RAS` | rasa-binned | `BURIED`, `INTERMEDIATE`, `EXPOSED`, `UNSPECIFIED` (name, int, or numeric string) | atoms | Binned RASA value. |
@@ -144,6 +144,59 @@ conditions:
 `C_CRD` and `C_SEQ` are the two conditions that take boolean selections directly in the spec;
 everything else above is an enum, string, or float value keyed in `conditions:`. Direct `C_INTCRD`
 entries are rejected — set internal coordinate conditioning through `C_CRDGRP` instead.
+
+### Target coordinates
+
+A plain `C_CRD: true` entry stores the atom's own coordinate, so the condition restates geometry
+the input already has. An entry that also carries `translate`, `coords` or `from_structure`
+stores a **supplied** coordinate instead: where that atom *should* be rather than where it is.
+This is the same condition channel and the same `(n_atoms, 3)` payload; only the source of the
+values differs.
+
+```yaml
+conditions:
+  C_CRD:
+    true:
+      - select: "sel('A/*/*/[N,CA,C,O]')"             # the atom's own coordinate
+      - select: "sel('A/*/[198-212]/[N,CA,C,O]')"     # 5 A along +x from where it is
+        translate: [5.0, 0.0, 0.0]
+      - select: "sel('A/*/[82-87]')"                  # read off a reference structure
+        from_structure: target_geometry.cif
+      - select: "sel('A/*/236/CA')"                   # one explicit position per atom
+        coords: [[12.5, -3.0, 44.1]]
+```
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `translate` | `[x, y, z]` in Å | Rigid shift of the selection from its position in the input. |
+| `from_structure` | path, relative to the spec file | Read each selected atom's target off that structure, matched on `(chain_id, res_id, atom_name)`. |
+| `coords` | list of `[x, y, z]`, one row per selected atom | Explicit positions. |
+| `read` | `coord` (default) or `condition` | With `from_structure`: take the reference's coordinates, or its own `C_CRD` annotation. |
+| `match_on` | list of annotation names | With `from_structure`: the fields atoms are paired on. |
+| `require_identity` | bool, default `true` | With `from_structure`: also require `res_name` to agree on each matched pair. |
+
+```{note}
+  - A target only applies to `C_CRD: true`; pairing one with `false` is rejected rather than
+    ignored, since clearing a condition and stating a target are different intentions.
+  - Each operation resolves against the **input structure**, so overlapping entries override
+    rather than compose: two `translate` entries over one atom leave it displaced by the second
+    alone, not by their sum.
+  - Selections and `from_structure` matching resolve against the input's **original** numbering,
+    the same pre-contig numbering the rest of `conditions:` uses. A reference structure must be
+    numbered like the input, not like the assembled output.
+  - `read: condition` is for a reference that is a generated design: a design carries the
+    geometry it was *asked for* in `C_CRD` and where it actually *went* in its coordinates.
+  - The model is given the stated coordinate as ground truth and nothing expresses tolerance
+    around it, so a target asserts a position rather than pulling toward one. Nothing pins the
+    atom either: the target reaches the model as an input feature, and the design follows it
+    only as far as the model chooses to.
+```
+
+The same operations are available as a pass over an annotated CIF that already exists, via
+`scripts/write_target_coords.py`, which takes either the shorthand flags or a target-spec file
+using the vocabulary above. Both routes work on inputs loaded with `input_as_annotated_cif:
+true`, and leave existing conditioning, expandable segments and the structure's own coordinates
+untouched.
 
 ### Index and coordinate group fields
 
