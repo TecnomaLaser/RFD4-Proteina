@@ -354,7 +354,61 @@ def _finalize_index_groups(atom_array: AtomArrayPlus, pending_index_groups: dict
     C_IDXGRP.set_annotation(atom_array, group_ids)
 
 
-def _apply_conditions(atom_array: AtomArrayPlus, conditions: dict, original_res_id: np.ndarray) -> None:
+#: Entry fields that make a ``C_CRD`` declaration carry its own target coordinates rather
+#: than copying the input structure's. Mirrors the target-spec vocabulary in
+#: :py:mod:`rfproteina.utils.target_coords`.
+_COORDINATE_TARGET_KEYS = ("from_structure", "coords", "translate")
+
+
+def _apply_coordinate_target(
+    atom_array: AtomArrayPlus,
+    indices: np.ndarray,
+    entry: dict,
+    value: Any,
+    spec_dir: Path,
+) -> None:
+    """Condition the selected atoms on supplied coordinates instead of their own.
+
+    Plain ``C_CRD: {true: [...]}`` copies ``atom_array.coord``, so the condition can only
+    restate geometry the input already has. An entry carrying ``from_structure``, ``coords``
+    or ``translate`` instead states where those atoms *should* be, which is the same
+    condition channel with a target rather than the input as its payload.
+
+    Selections and any ``from_structure`` matching resolve against the input's **original**
+    numbering, because ``_apply_conditions`` swaps ``res_id`` for the pre-contig values while
+    conditions are applied. A reference structure must therefore be numbered like the input,
+    not like the assembled output.
+    """
+    # Imported here rather than at module scope: target_coords imports this module for
+    # structure loading, so a top-level import would be circular.
+    from rfproteina.utils.target_coords import resolve_targets_for_entry, set_coordinate_targets
+
+    if not _coerce_bool(value):
+        raise ValueError(
+            "C_CRD: a target ("
+            + "/".join(_COORDINATE_TARGET_KEYS)
+            + f") only makes sense when switching the condition on, not with value {value!r}. "
+            "Remove the target to clear the condition."
+        )
+    if indices.size == 0:
+        raise ValueError(
+            f"C_CRD: selection {entry['select']!r} matched no atoms, so the target it carries "
+            "would be written nowhere."
+        )
+    targets, _op, _unmatched = resolve_targets_for_entry(
+        atom_array, indices, entry, spec_dir=spec_dir
+    )
+    # allow_new: in a spec this declaration is what creates the conditioning, so the atoms
+    # are expected not to carry it yet.
+    set_coordinate_targets(atom_array, indices, targets, allow_new_conditioned_atoms=True)
+
+
+def _apply_conditions(
+    atom_array: AtomArrayPlus,
+    conditions: dict,
+    original_res_id: np.ndarray,
+    spec_dir: Path = Path("."),
+) -> None:
     """Set every annotation in ``conditions:`` on ``atom_array``, in place (§4.4).
 
     Selections are resolved against ``original_res_id`` (pre-contig numbering) rather
@@ -431,7 +485,10 @@ def _apply_conditions(atom_array: AtomArrayPlus, conditions: dict, original_res_
                                 f"{annotation_name}: `group:` is only meaningful for C_IDX (value false), "
                                 f"not {value!r}."
                             )
-                        _apply_condition_value(cls, atom_array, indices, value)
+                        if cls is C_CRD and any(k in entry for k in _COORDINATE_TARGET_KEYS):
+                            _apply_coordinate_target(atom_array, indices, entry, value, spec_dir)
+                        else:
+                            _apply_condition_value(cls, atom_array, indices, value)
                 if groups:
                     _apply_grouped_condition(
                         cls,
@@ -531,7 +588,7 @@ def build_annotated_atom_array_from_condition_spec(
 
     conditions = spec.get("conditions")
     if conditions:
-        _apply_conditions(atom_array, conditions, original_res_id)
+        _apply_conditions(atom_array, conditions, original_res_id, spec_dir)
 
     _finalize(example_id, atom_array, strict=strict, validate=validate)
 
